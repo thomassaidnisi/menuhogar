@@ -1,5 +1,5 @@
 import React from 'react';
-import { Calendar, ShoppingBag, ChefHat, MessageSquare, ArrowRight, CheckCircle2, User, HelpCircle } from 'lucide-react';
+import { Calendar, ShoppingBag, ChefHat, MessageSquare, ArrowRight, CheckCircle2, User, HelpCircle, Download, Upload } from 'lucide-react';
 import { DayMenu, TeamMember, WeekPlan } from '../types';
 
 interface HomeProps {
@@ -263,6 +263,54 @@ export default function Home({
           </button>
         </div>
       </div>
+
+      {/* Respaldo: todo vive en el localStorage de este navegador */}
+      <div className="flex flex-wrap items-center gap-3 border-t border-[#E8E4DC] pt-4 text-xs text-[#8A8579]">
+        <span>Tus datos se guardan solo en este navegador.</span>
+        <button onClick={exportData} className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#E8E4DC] rounded-lg hover:border-[#4A7856]/60 text-[#2B2B28] font-medium">
+          <Download className="w-3.5 h-3.5" /> Exportar mis datos
+        </button>
+        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#E8E4DC] rounded-lg hover:border-[#4A7856]/60 text-[#2B2B28] font-medium cursor-pointer">
+          <Upload className="w-3.5 h-3.5" /> Importar mis datos
+          <input type="file" accept="application/json,.json" className="sr-only" onChange={importData} />
+        </label>
+      </div>
     </div>
   );
+}
+
+function exportData() {
+  const data: Record<string, string> = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)!;
+    if (key.startsWith('mh_')) data[key] = localStorage.getItem(key)!;
+  }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `menuhogar-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function importData(e: React.ChangeEvent<HTMLInputElement>) {
+  const file = e.target.files?.[0];
+  e.target.value = ''; // permite reelegir el mismo archivo
+  if (!file) return;
+  let data: unknown;
+  try {
+    data = JSON.parse(await file.text());
+  } catch {
+    alert('El archivo no es un JSON válido.');
+    return;
+  }
+  const entries = data && typeof data === 'object' && !Array.isArray(data) ? Object.entries(data) : [];
+  if (!entries.length || !entries.every(([k, v]) => k.startsWith('mh_') && typeof v === 'string')) {
+    alert('El archivo no parece un respaldo de MenuHogar.');
+    return;
+  }
+  if (!confirm(`Esto reemplaza todos tus datos actuales de MenuHogar por los del archivo (${entries.length} claves). ¿Seguir?`)) return;
+  Object.keys(localStorage).filter((k) => k.startsWith('mh_')).forEach((k) => localStorage.removeItem(k));
+  entries.forEach(([k, v]) => localStorage.setItem(k, v as string));
+  location.reload(); // App lee el localStorage al montar
 }

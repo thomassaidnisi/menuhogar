@@ -1,6 +1,6 @@
 import express from 'express';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 
@@ -15,9 +15,107 @@ import { nutritionMealRecipes, nutritionSnackRecipes, guideSections, ORIGIN_LABE
 import { Recipe } from './src/types';
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
+app.set('trust proxy', 1); // Railway's edge proxy: req.ip = real client IP from X-Forwarded-For
 app.use(express.json({ limit: '10mb' })); // recipe screenshots as base64 can exceed the 100kb default
+app.use(express.urlencoded({ extended: false })); // login form
+
+// ---------- Rate limiting (in memory: single instance, single user) ----------
+
+type Bucket = { n: number; reset: number };
+function overLimit(map: Map<string, Bucket>, key: string, max: number, windowMs: number, count = true): boolean {
+  const now = Date.now();
+  let b = map.get(key);
+  if (!b || b.reset < now) map.set(key, (b = { n: 0, reset: now + windowMs }));
+  if (count) b.n++;
+  return count ? b.n > max : b.n >= max; // peek: already at the cap?
+}
+const apiHits = new Map<string, Bucket>();
+const loginFails = new Map<string, Bucket>();
+setInterval(() => {
+  const now = Date.now();
+  for (const m of [apiHits, loginFails]) for (const [k, b] of m) if (b.reset < now) m.delete(k);
+}, 10 * 60_000).unref();
+
+// Daily cap on Gemini calls (resets at 00:00 UTC; also on restart — ponytail: in-memory, fine for one user)
+const GEMINI_DAILY_LIMIT = Number(process.env.GEMINI_DAILY_LIMIT) || 200;
+let geminiDay = '';
+let geminiCalls = 0;
+function geminiQuotaLeft(): boolean {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== geminiDay) {
+    geminiDay = today;
+    geminiCalls = 0;
+  }
+  return geminiCalls < GEMINI_DAILY_LIMIT;
+}
+
+// ---------- Single-password gate (only when APP_PASSWORD is set) ----------
+
+const APP_PASSWORD = process.env.APP_PASSWORD;
+const AUTH_COOKIE = 'mh_auth';
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+const sha256 = (v: string) => crypto.createHash('sha256').update(v).digest();
+// Keyed with the password itself: changing APP_PASSWORD logs every session out.
+const sign = (v: string) => crypto.createHmac('sha256', APP_PASSWORD!).update(v).digest('base64url');
+
+function hasValidSession(req: express.Request): boolean {
+  const m = /(?:^|;\s*)mh_auth=([^;]+)/.exec(req.headers.cookie || '');
+  if (!m) return false;
+  const [exp, sig] = decodeURIComponent(m[1]).split('.');
+  if (!exp || !sig || !(Number(exp) > Date.now())) return false;
+  const a = Buffer.from(sig);
+  const b = Buffer.from(sign(exp));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const loginPage = (error = '') => `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MenuHogar</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#FDFCFA;font-family:system-ui,sans-serif;color:#2B2B28}
+form{background:#fff;border:1px solid #E8E4DC;border-radius:16px;padding:32px;width:min(320px,85vw);display:grid;gap:14px}
+h1{margin:0;font-family:Georgia,serif;font-size:24px}input,button{font:inherit;padding:10px 12px;border-radius:10px;border:1px solid #E8E4DC}
+button{background:#4A7856;color:#fff;border:0;font-weight:600;cursor:pointer}p{margin:0;color:#B0413E;font-size:14px}</style></head>
+<body><form method="post" action="/login"><h1>MenuHogar</h1><label for="pw">Contraseña</label>
+<input id="pw" type="password" name="password" autocomplete="current-password" autofocus required>
+${error ? `<p role="alert">${error}</p>` : ''}<button type="submit">Entrar</button></form></body></html>`;
+
+if (APP_PASSWORD) {
+  app.get('/login', (_req, res) => res.send(loginPage()));
+  app.post('/login', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (overLimit(loginFails, ip, 5, 15 * 60_000, false)) {
+      return res.status(429).send(loginPage('Demasiados intentos. Probá de nuevo en 15 minutos.'));
+    }
+    const ok = crypto.timingSafeEqual(sha256(String(req.body?.password ?? '')), sha256(APP_PASSWORD));
+    if (!ok) {
+      overLimit(loginFails, ip, 5, 15 * 60_000);
+      return res.status(401).send(loginPage('Contraseña incorrecta.'));
+    }
+    loginFails.delete(ip);
+    const exp = String(Date.now() + SESSION_MS);
+    res.cookie(AUTH_COOKIE, `${exp}.${sign(exp)}`, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: SESSION_MS });
+    res.redirect('/');
+  });
+  app.use((req, res, next) => {
+    if (hasValidSession(req)) return next();
+    if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'No autorizado' });
+    res.redirect('/login');
+  });
+} else if (IS_PROD) {
+  console.warn('APP_PASSWORD no está definida: la app queda abierta a cualquiera con la URL.');
+}
+
+// Every /api/* route calls Gemini: per-IP rate limit + daily cap.
+app.use('/api', (req, res, next) => {
+  if (overLimit(apiHits, req.ip || 'unknown', 30, 60_000)) {
+    return res.status(429).json({ error: 'Demasiadas solicitudes seguidas. Esperá un minuto.' });
+  }
+  if (!geminiQuotaLeft()) {
+    return res.status(429).json({ error: `Se alcanzó el tope diario de ${GEMINI_DAILY_LIMIT} llamadas a la IA. Vuelve a estar disponible mañana.` });
+  }
+  next();
+});
 
 // Initialize Gemini SDK with telemetry header as required
 const apiKey = process.env.GEMINI_API_KEY;
@@ -227,6 +325,7 @@ app.post('/api/chat', async (req, res) => {
       parts: [{ text: message }]
     });
 
+    geminiCalls++;
     const response = await ai.models.generateContent({
       model: 'gemini-3.5-flash',
       contents: contents,
@@ -367,6 +466,7 @@ async function generateJsonWithFallback(
   outer: for (const model of JSON_MODE_MODELS) {
     for (let attempt = 1; attempt <= ATTEMPTS_PER_MODEL; attempt++) {
       try {
+        geminiCalls++;
         response = await ai!.models.generateContent({
           model,
           contents: [{ role: 'user', parts }],
@@ -554,7 +654,8 @@ app.post('/api/prep-tasks', async (req, res) => {
 
 // Setup Vite Dev server or Serve static files in production
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite'); // dev only: HMR + on-the-fly TS/JSX
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
